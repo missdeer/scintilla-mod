@@ -1408,13 +1408,23 @@ void Document::HighlightUrl(Sci_PositionU startPos, Sci_Position length, const u
 						Sci_PositionU pos = startPos - 5;
 						while (true) {
 							ch = cbView[pos];
-							if (pos == backPos || pos + kMaxSchemeNameLength < startPos || !(kUrlCharClass[ch] & UrlCharMask_SchemeName) || StyleIndexAt(pos) != initStyle) {
+							if (!(kUrlCharClass[ch] & UrlCharMask_SchemeName)) {
 								break;
 							}
+							if (StyleIndexAt(pos) != initStyle) {
+								++pos;
+								ch = chPrev;
+								break;
+							}
+							if (pos == backPos || pos + kMaxSchemeNameLength < startPos) {
+								break;
+							}
+							chPrev = ch;
 							--pos;
 						}
 						if (IsDBCSLeadByte(ch)) {
 							++pos;
+							ch = chPrev;
 						}
 						chPrev = '\0';
 						while (pos < startPos && !IsAlpha(ch)) {
@@ -1479,7 +1489,8 @@ void Document::HighlightUrl(Sci_PositionU startPos, Sci_Position length, const u
 				}
 				if (invalid) {
 					const int offset = (!punctuation || ch == '/' || (ch == ')' && parenCount == 0)) ? 0 : 1;
-					DecorationFillRange(backPos, 1, startPos - backPos - offset);
+					const Sci::Position linkLen = startPos - backPos - offset;
+					DecorationFillRange(backPos, 1, linkLen);
 					backPos = startPos;
 					result = AutoLink::None;
 					break;
