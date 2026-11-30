@@ -16,8 +16,7 @@ struct FontSpecification {
 	int size = defaultFontSize;
 	Scintilla::FontWeight weight = Scintilla::FontWeight::Normal;
 	Scintilla::FontStretch stretch = Scintilla::FontStretch::Normal;
-	bool italic = false;
-	//bool checkMonospaced = false;
+	int italic = false;
 	Scintilla::CharacterSet characterSet = Scintilla::CharacterSet::Default;
 	Scintilla::FontQuality extraFontFlag = Scintilla::FontQuality::QualityDefault;
 	constexpr FontSpecification(const char *fontName_, int size_) noexcept :
