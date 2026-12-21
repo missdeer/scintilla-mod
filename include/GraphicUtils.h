@@ -74,17 +74,20 @@ uint16_t (value + 127) / 255
 	=> (value + 255) >> 8
 */
 
-#if NP2_USE_SSE2
-inline __m128i mm_div_epu16_by_255(__m128i i16x8) noexcept {
-	// uint16_t value / 255  => (value * 0x8081) >> (16 + 7)
-	i16x8 = _mm_mulhi_epu16(i16x8, _mm_set1_epi16(-0x8000 | 0x81));
-	return _mm_srli_epi16(i16x8, 7);
+constexpr unsigned alpha_scale_div255(unsigned fore, unsigned alpha, unsigned back) noexcept {
+	fore = fore*alpha + back;
+	return (fore * 0x0101) >> 16;
+}
+constexpr unsigned alpha_blend_div255(unsigned fore, unsigned alpha, unsigned back) noexcept {
+	fore = fore*alpha + back*(255 ^ alpha) + 128;
+	return (fore * 0x0101) >> 16;
 }
 
-inline __m128i mm_divlo_epu16_by_255(__m128i i32x4) noexcept {
-	// uint16_t value / 255  => (value * 0x8081) >> (16 + 7)
-	i32x4 = _mm_mulhi_epu16(i32x4, _mm_set1_epi32(0x8081));
-	return _mm_srli_epi32(i32x4, 7);
+#if NP2_USE_SSE2
+inline __m128i mm_div_epu16_by_255(__m128i i16x8) noexcept {
+	const __m128i i16x8_0x0101 = _mm_set1_epi16(0x0101);
+	i16x8 = _mm_add_epi16(i16x8, _mm_srli_epi16(i16x8_0x0101, 1));
+	return _mm_mulhi_epu16(i16x8, i16x8_0x0101);
 }
 
 inline __m128i mm_setlo_alpha_epi16(uint32_t alpha) noexcept {
@@ -106,9 +109,7 @@ inline __m128i mm_alpha_blend_epi16(__m128i fore, __m128i back, __m128i alpha) n
 	fore = _mm_mullo_epi16(fore, alpha);
 	back = _mm_mullo_epi16(back, mm_xor_alpha_epi16(alpha));
 	fore = _mm_add_epi16(fore, back);
-	const __m128i i16x8_0x0101 = _mm_set1_epi16(0x0101);
-	fore = _mm_add_epi16(fore, _mm_srli_epi16(i16x8_0x0101, 1));
-	return _mm_mulhi_epu16(fore, i16x8_0x0101);
+	return mm_div_epu16_by_255(fore);
 }
 
 
@@ -229,6 +230,7 @@ inline __m128i unpack_color_epi32_sse4_si32(uint32_t color) noexcept {
 }
 
 inline __m256i pack_color_epi16_avx2_si256(__m256i i16x16) noexcept {
+	// _mm_packus_epi16(_mm256_castsi256_si128(i16x16), _mm256_extracti128_si256(i16x16, 1));
 	return _mm256_permute4x64_epi64(_mm256_packus_epi16(i16x16, i16x16), 8);
 }
 
