@@ -519,7 +519,13 @@ struct RenderTargets {
 #if _WIN32_WINNT >= _WIN32_WINNT_WIN7
 	ComPtr<ID2D1DeviceContext> pDeviceContext;
 #endif
-	bool valid = true;
+	uint8_t renderTargetType = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+	bool dropDevice = false;
+	bool dropTarget = false;
+	bool useGPU = false;
+	HWND hwnd{};
+	HANDLE wakeupThread{};
+	DCRenderTarget wakeupTarget;
 	[[nodiscard]] ID2D1RenderTarget *RenderTarget() const noexcept {
 		if (pHwndRT)
 			return pHwndRT.Get();
@@ -548,7 +554,7 @@ struct DirectDevice {
 	ComPtr<IDXGIDevice> pDXGIDevice;
 
 	void Release() noexcept;
-	HRESULT CreateDevice() noexcept;
+	HRESULT CreateDevice(D2D1_RENDER_TARGET_TYPE renderTargetType) noexcept;
 };
 
 void DirectDevice::Release() noexcept {
@@ -557,12 +563,8 @@ void DirectDevice::Release() noexcept {
 	pDXGIDevice = nullptr;
 }
 
-HRESULT DirectDevice::CreateDevice() noexcept {
-	if (pDirect2DDevice) {	// Must be released before creation
-		return E_FAIL;
-	}
-
-	HRESULT hr = CreateD3D(pDirect3DDevice);
+HRESULT DirectDevice::CreateDevice(D2D1_RENDER_TARGET_TYPE renderTargetType) noexcept {
+	HRESULT hr = CreateD3D(pDirect3DDevice, renderTargetType);
 	if (FAILED(hr)) {
 		return hr;
 	}
@@ -573,7 +575,7 @@ HRESULT DirectDevice::CreateDevice() noexcept {
 		return hr;
 	}
 
-	hr = pD2DFactory->CreateDevice(pDXGIDevice.Get(), pDirect2DDevice.ReleaseAndGetAddressOf());
+	hr = pD2DFactory->CreateDevice(pDXGIDevice.Get(), pDirect2DDevice.GetAddressOf());
 	if (FAILED(hr)) {
 		// Platform::DebugPrintf("Failed to create D2D device 0x%lx\n", hr);
 	}
@@ -660,9 +662,9 @@ class ScintillaWin final :
 		surface->SetRenderingParams(defaultRenderingParams.Get(), customRenderingParams.Get());
 	}
 	bool UpdateRenderingParams(bool force) noexcept;
-	void CreateRenderTarget() noexcept;
+	HRESULT CreateRenderTarget(HWND hwnd) noexcept;
 #if _WIN32_WINNT >= _WIN32_WINNT_WIN7
-	HRESULT Create3D() noexcept;
+	HRESULT Create3D(D2D1_RENDER_TARGET_TYPE renderTargetType) noexcept;
 	HRESULT SetBackBuffer(IDXGISwapChain1 *pSwapChain) const noexcept;
 	HRESULT CreateSwapChain(HWND hwnd) noexcept;
 #endif
@@ -939,7 +941,21 @@ namespace {
 
 HRESULT CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *renderTargetProperties,
 	const D2D1_HWND_RENDER_TARGET_PROPERTIES *hwndRenderTargetProperties, HwndRenderTarget &hwndRT) noexcept {
-	return pD2DFactory->CreateHwndRenderTarget(renderTargetProperties, hwndRenderTargetProperties, hwndRT.ReleaseAndGetAddressOf());
+	return pD2DFactory->CreateHwndRenderTarget(renderTargetProperties, hwndRenderTargetProperties, hwndRT.GetAddressOf());
+}
+
+DWORD WINAPI WakeupGPUThread(LPVOID lpParam) noexcept {
+	auto &targets = *static_cast<RenderTargets *>(lpParam);
+	const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(
+		D2D1_RENDER_TARGET_TYPE_DEFAULT,
+		{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE },
+		dpiDefault, dpiDefault);
+	// const ElapsedPeriod period;
+	/*const HRESULT hr = */pD2DFactory->CreateDCRenderTarget(&drtp, targets.wakeupTarget.GetAddressOf());
+	// const double duration = period.Duration()*1e3;
+	::PostMessage(targets.hwnd, static_cast<UINT>(Message::SetTechnology), 0, TRUE);
+	// printf("D2D GPU wakeup %lx: %.6f\n", hr, duration);
+	return 0;
 }
 
 }
@@ -993,14 +1009,14 @@ bool ScintillaWin::UpdateRenderingParams(bool force) noexcept {
 }
 
 #if _WIN32_WINNT >= _WIN32_WINNT_WIN7
-HRESULT ScintillaWin::Create3D() noexcept {
-	if (device.pDirect2DDevice) {
+HRESULT ScintillaWin::Create3D(D2D1_RENDER_TARGET_TYPE renderTargetType) noexcept {
+	if (device.pDirect2DDevice && !targets.dropDevice) {
 		return S_OK;
 	}
-	targets.Release();
+	targets.dropDevice = false;
 	pDXGISwapChain = nullptr;
 	device.Release();
-	const HRESULT hr = device.CreateDevice();
+	const HRESULT hr = device.CreateDevice(renderTargetType);
 	if (FAILED(hr)) {
 		device.Release();
 	}
@@ -1008,50 +1024,52 @@ HRESULT ScintillaWin::Create3D() noexcept {
 }
 #endif
 
-void ScintillaWin::CreateRenderTarget() noexcept {
-	HWND hw = MainHWND();
-
+HRESULT ScintillaWin::CreateRenderTarget(HWND hwnd) noexcept {
 	// Create a Direct2D render target.
+	const D2D1_RENDER_TARGET_TYPE renderTargetType = static_cast<D2D1_RENDER_TARGET_TYPE>(targets.renderTargetType);
 
 	if (technology == Technology::DirectWriteDC) {
 		const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(
-			D2D1_RENDER_TARGET_TYPE_DEFAULT,
+			renderTargetType,
 			{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE },
 			dpiDefault, dpiDefault);
 
 		const HRESULT hr = CreateDCRenderTarget(&drtp, targets.pDCRT);
 		if (FAILED(hr)) {
 			// Platform::DebugPrintf("Failed CreateDCRenderTarget 0x%lx\n", hr);
-			targets.Release();
+			DropRenderTarget();
 		} else {
 			//D2D1::Matrix3x2F invertX = D2D1::Matrix3x2F(-1, 0, 0, 1, 0, 0);
 			//D2D1::Matrix3x2F moveX = D2D1::Matrix3x2F::Translation(rc.right - rc.left, 0);
 			//pRenderTarget->SetTransform(invertX * moveX);
 		}
+		return hr;
 	}
 #if _WIN32_WINNT >= _WIN32_WINNT_WIN7
-	else if (technology == Technology::DirectWrite1) {
-		HRESULT hr = Create3D();	// Need pDirect2DDevice
+	if (technology == Technology::DirectWrite1) {
+		HRESULT hr = Create3D(renderTargetType);	// Need pDirect2DDevice
 		if (SUCCEEDED(hr)) {
 			hr = device.pDirect2DDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-				targets.pDeviceContext.ReleaseAndGetAddressOf());
+				targets.pDeviceContext.GetAddressOf());
 			if (FAILED(hr)) {
 				// Platform::DebugPrintf("Failed CreateDeviceContext 0x%lx\n", hr);
+				DropRenderTarget();
 			} else {
-				hr = CreateSwapChain(hw);
+				hr = CreateSwapChain(hwnd);
 				if (FAILED(hr)) {
 					// Platform::DebugPrintf("Failed CreateSwapChain 0x%lx\n", hr);
-					targets.Release();
+					DropRenderTarget();
 				}
 			}
 		}
+		return hr;
 	}
 #endif
-	else { // DirectWrite or DirectWriteRetain
-		const RECT rc = GetClientRect(hw);
+	{ // DirectWrite or DirectWriteRetain
+		const RECT rc = GetClientRect(hwnd);
 
 		const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(
-			D2D1_RENDER_TARGET_TYPE_DEFAULT,
+			renderTargetType,
 			{ DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN },
 			dpiDefault, dpiDefault);
 
@@ -1059,15 +1077,16 @@ void ScintillaWin::CreateRenderTarget() noexcept {
 			D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS : D2D1_PRESENT_OPTIONS_NONE;
 
 		const D2D1_HWND_RENDER_TARGET_PROPERTIES dhrtp = D2D1::HwndRenderTargetProperties(
-			hw,
+			hwnd,
 			GetSizeUFromRect(rc),
 			presentOptions);
 
 		const HRESULT hr = CreateHwndRenderTarget(&drtp, &dhrtp, targets.pHwndRT);
 		if (FAILED(hr)) {
 			// Platform::DebugPrintf("Failed CreateHwndRenderTarget 0x%lx\n", hr);
-			targets.Release();
+			DropRenderTarget();
 		}
+		return hr;
 	}
 }
 
@@ -1146,19 +1165,29 @@ HRESULT ScintillaWin::CreateSwapChain(HWND hwnd) noexcept {
 #endif // _WIN32_WINNT >= _WIN32_WINNT_WIN7
 
 void ScintillaWin::EnsureRenderTarget(HDC hdc) noexcept {
-	if (!targets.valid) {
+	HWND hwnd = MainHWND();
+	if (targets.dropTarget) {
+		targets.dropTarget = false;
 		DropRenderTarget();
-		targets.valid = true;
 	}
 	if (!targets.RenderTarget()) {
-		CreateRenderTarget();
+		// const ElapsedPeriod period;
+		const HRESULT hr = CreateRenderTarget(hwnd);
+		// const double duration = period.Duration()*1e3;
+		// printf("CreateRenderTarget %d/%d: %.6f\n", (int)technology, targets.renderTargetType, duration);
 		// Pixmaps were created to be compatible with previous render target so
 		// need to be recreated.
 		DropGraphics();
+		if (SUCCEEDED(hr) && targets.useGPU && !targets.hwnd) {
+			targets.hwnd = hwnd;
+			targets.wakeupThread = ::CreateThread(nullptr, 0, WakeupGPUThread, &targets, 0, nullptr);
+		} else if (SUCCEEDED(hr)) {
+			targets.wakeupTarget = nullptr;
+		}
 	}
 
 	if ((technology == Technology::DirectWriteDC) && targets.pDCRT) {	// DC RenderTarget needs binding
-		const RECT rcWindow = GetClientRect(MainHWND());
+		const RECT rcWindow = GetClientRect(hwnd);
 		const HRESULT hr = targets.pDCRT->BindDC(hdc, &rcWindow);
 		if (FAILED(hr)) {
 			//Platform::DebugPrintf("BindDC failed 0x%lx\n", hr);
@@ -1457,7 +1486,7 @@ sptr_t ScintillaWin::WndPaint() {
 		::ValidateRect(MainHWND(), nullptr);
 	}
 	paintState = PaintState::notPainting;
-
+	// printf("%s %d/%d: %.6f\n", __func__, (int)technology, targets.renderTargetType, ep.Duration()*1e3);
 	// Restore debug output state
 	//Platform::ShowAssertionPopUps(assertsPopup);
 
@@ -1931,7 +1960,7 @@ void ScintillaWin::SizeWindow() {
 		if (paintState == PaintState::notPainting) {
 			DropRenderTarget();
 		} else {
-			targets.valid = false;
+			targets.dropTarget = true;
 		}
 	}
 	//Platform::DebugPrintf("Scintilla WM_SIZE %d %d\n", LOWORD(lParam), HIWORD(lParam));
@@ -2424,12 +2453,22 @@ sptr_t ScintillaWin::SciMessage(Message iMessage, uptr_t wParam, sptr_t lParam) 
 		break;
 
 	case Message::SetTechnology:
-		if (const Technology technologyNew = static_cast<Technology>(wParam);
-			(technologyNew == Technology::Default) ||
-			(technologyNew == Technology::DirectWriteRetain) ||
-			(technologyNew == Technology::DirectWriteDC) ||
-			(technologyNew == Technology::DirectWrite) ||
-			(technologyNew == Technology::DirectWrite1)) {
+		if (lParam != 0) {
+			targets.renderTargetType = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+			targets.dropDevice = true;
+			HANDLE handle = targets.wakeupThread;
+			targets.wakeupThread = {};
+			::CloseHandle(handle);
+			if (technology != Technology::Default) {
+				// Invalidate all cached information including layout.
+				vs.fontsValid = false;
+				DropRenderTarget();
+				UpdateRenderingParams(true);
+				InvalidateStyleRedraw();
+			}
+			break;
+		}
+		if (const Technology technologyNew = static_cast<Technology>(wParam); technologyNew <= Technology::DirectWrite1) {
 			if (technology != technologyNew) {
 				if (technologyNew != Technology::Default) {
 					if (!LoadD2D()) {
@@ -2439,11 +2478,12 @@ sptr_t ScintillaWin::SciMessage(Message iMessage, uptr_t wParam, sptr_t lParam) 
 				} else {
 					bidirectional = Bidirectional::Disabled;
 				}
-				DropRenderTarget();
 				view.bufferedDraw = technologyNew == Technology::Default;
 				technology = technologyNew;
+				targets.useGPU = technologyNew != Technology::Default;
 				// Invalidate all cached information including layout.
 				vs.fontsValid = false;
+				DropRenderTarget();
 				UpdateRenderingParams(true);
 				InvalidateStyleRedraw();
 			}
@@ -4103,11 +4143,13 @@ void ScintillaWin::FullPaint() {
  * This paint will not be abandoned.
  */
 void ScintillaWin::FullPaintDC(HDC hdc) {
+	//const ElapsedPeriod ep;
 	paintState = PaintState::painting;
 	rcPaint = GetClientRectangle();
 	paintingAllText = true;
 	PaintDC(hdc);
 	paintState = PaintState::notPainting;
+	// printf("%s %d/%d: %.6f\n", __func__, (int)technology, targets.renderTargetType, ep.Duration()*1e3);
 }
 
 // https://docs.microsoft.com/en-us/windows/desktop/api/oleidl/nf-oleidl-idroptarget-dragenter
@@ -4538,7 +4580,7 @@ void ScintillaWin::CTPaint(HWND hWnd) {
 		// Create a Direct2D render target.
 
 		const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(
-			D2D1_RENDER_TARGET_TYPE_DEFAULT,
+			static_cast<D2D1_RENDER_TARGET_TYPE>(targets.renderTargetType),
 			{ DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN },
 			dpiDefault, dpiDefault);
 
